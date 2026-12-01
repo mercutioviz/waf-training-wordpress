@@ -101,8 +101,15 @@ services:
     command: tail -f /dev/null
 
 volumes:
+  # Names are pinned explicitly. Without `name:` Compose derives them from the
+  # directory name, so renaming or re-cloning the checkout silently yields empty
+  # volumes and an apparently un-provisioned site. These values match what the
+  # directory-derived names already were, so pinning them changes nothing on an
+  # existing install. Back them up with ./backup-techgear.sh before any prune.
   mysql_data:
+    name: waf-training-wordpress_mysql_data
   wordpress_data:
+    name: waf-training-wordpress_wordpress_data
 
 networks:
   techgear_network:

@@ -51,23 +51,26 @@ failed to register layer: symlink ... no such file or directory
 
 ### Solution 1: Light Cleanup (Try this first)
 ```bash
-sudo docker compose down
-sudo docker system prune -f
+sudo docker compose stop          # stop, NOT down - see the warning below
+sudo docker builder prune -af
+sudo docker image prune -f
 sudo docker compose up -d
 ```
 
 ### Solution 2: Use the cleanup script
 ```bash
 sudo bash docker-cleanup.sh
-# Choose option 1 for light cleanup
+# Choose option 1 - build cache and dangling images only, no data loss
 # Then: sudo docker compose up -d
 ```
 
-### Solution 3: Full Docker cleanup
+### Solution 3: Full Docker cleanup — DESTROYS SEEDED CONTENT
 ```bash
+./backup-techgear.sh              # do this first, it takes under a minute
 sudo docker compose down
 sudo docker system prune -a --volumes
-sudo docker compose up -d
+sudo docker compose up -d --build
+./restore-techgear.sh
 ```
 
 ### Solution 4: Restart Docker daemon
@@ -75,6 +78,94 @@ sudo docker compose up -d
 sudo systemctl restart docker
 sudo docker compose up -d
 ```
+
+### Why `stop` and not `down`
+
+Docker treats a named volume as "in use" only while some **container** references
+it — running or stopped. `docker compose down` deletes the containers, which
+instantly makes `mysql_data` and `wordpress_data` orphans, and any later
+`docker volume prune` or `docker system prune --volumes` then deletes them
+without further warning. `docker compose stop` leaves the containers in place
+and the volumes referenced. Use `stop` before any prune.
+
+## Out of Inodes
+
+### Symptoms
+```
+no space left on device
+```
+...while `df -h` shows plenty of free space. Check inodes, not bytes:
+
+```bash
+df -i /
+```
+
+A lab host can hit 100% inode use at ~30% disk use, so ordinary capacity alerts
+stay green right through it.
+
+### Cause
+
+Images and build cache, not volumes. The overlayfs storage driver unpacks every
+image layer as a full tree of small files, and each `docker compose build` of
+`techgear/nginx-keylog` leaves the previous layers dangling. The two volumes
+hold a few hundred MB across comparatively few files.
+
+### Solution
+
+Clean images and cache; leave volumes alone. In escalating order, stopping as
+soon as `df -i` looks healthy:
+
+```bash
+docker builder prune -af     # build cache only - zero risk
+docker image prune -f        # dangling/untagged images - zero risk
+docker image prune -a -f     # images not used by a container - no data loss
+```
+
+The third removes the locally built `techgear/nginx-keylog`; rebuild it with
+`docker compose up -d --build`. **Do not** reach for `docker volume prune` or
+`docker system prune --volumes` — they reclaim almost no inodes and destroy all
+seeded content.
+
+### Prevention
+
+Cap the build cache in `/etc/docker/daemon.json`:
+
+```json
+{
+  "builder": { "gc": { "enabled": true, "defaultKeepStorage": "10GB" } }
+}
+```
+
+Then `sudo systemctl restart docker`. Monitor `df -i`, not just `df -h`.
+
+## Backup and Restore
+
+A full `setup.sh` re-provision takes ~45 minutes. A backup restores in about a
+minute, so take one before any cleanup that could touch volumes.
+
+```bash
+./backup-techgear.sh             # create a set in ./backups (gitignored)
+./backup-techgear.sh --list      # show existing sets, newest first
+./restore-techgear.sh            # restore the newest set
+./restore-techgear.sh techgear-20261130-192040
+./restore-techgear.sh --yes <set>   # skip the confirmation prompt
+```
+
+A set is ~150 MB and contains a `mysqldump` of the database plus a tarball of
+`wp-content` (plugins, themes, uploads), with a `manifest.json` carrying sha256
+checksums that `restore-techgear.sh` verifies before it touches anything.
+
+WordPress **core is deliberately not captured** — the `wordpress:fpm` image
+reinstalls it on first boot, and a raw copy of the MySQL data directory is
+fragile across MySQL versions. For the same reason the restore re-runs
+`configure_wordpress_constants` and `configure_permalinks`: a fresh image boot
+writes a stock `wp-config.php` without the dynamic `$_SERVER['HTTPS']`
+computation, which breaks the scheme chain until those steps run again.
+
+`backup-techgear.sh` needs only the `db` service running. `KEEP=5` sets are
+retained by default; override with `KEEP=0` to keep all, or `BACKUP_DIR` to
+write elsewhere. Keep backups off `/var/lib/docker` — `nuke-docker.sh` does
+`rm -rf` on that path and nothing in Docker can protect against it.
 
 ## Obsolete Version Warning
 
@@ -361,27 +452,43 @@ MYSQL_INNODB_BUFFER_POOL_SIZE: 512M
 
 ## Volume Issues
 
+The two volumes are named explicitly in `docker-compose.yml`
+(`waf-training-wordpress_mysql_data` and `waf-training-wordpress_wordpress_data`)
+rather than derived from the directory name, so renaming or re-cloning the
+checkout no longer silently yields empty volumes. Confirm what Compose will
+actually use with:
+
+```bash
+docker compose config --format json | jq '.volumes'
+```
+
 ### Error: "Volume is in use"
 ```bash
-# Stop all containers using the volume
-sudo docker compose down
+# Stop the containers using the volume - stop, not down
+sudo docker compose stop
 
 # List volumes
 sudo docker volume ls
+```
 
-# Remove specific volume
-sudo docker volume rm wordpress-waf-training_wordpress_data
+Removing a volume destroys the seeded content in it. Back up first
+(`./backup-techgear.sh`), and name the volume explicitly rather than reaching
+for `docker volume prune`, which deletes every unreferenced volume on the host:
 
-# Or remove all unused volumes
-sudo docker volume prune
+```bash
+./backup-techgear.sh
+sudo docker compose down
+sudo docker volume rm waf-training-wordpress_wordpress_data
 ```
 
 ### Reset to clean state
 ```bash
-# WARNING: This deletes ALL data
+# WARNING: This deletes ALL data in both volumes
+./backup-techgear.sh          # unless you really want to lose it
 sudo docker compose down -v
 sudo docker compose up -d
-# Wait for initialization
+# Then either restore (~1 min) or re-provision from scratch (~45 min)
+./restore-techgear.sh
 sudo docker compose exec wpcli bash /setup.sh
 ```
 

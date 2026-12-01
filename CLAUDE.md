@@ -86,6 +86,21 @@ Full reset (destroys both volumes and all seeded content):
 docker-compose down -v && docker-compose up -d
 ```
 
+Backup/restore, because a re-provision costs ~45 minutes and a restore ~1:
+
+```bash
+./backup-techgear.sh          # ~150MB set in ./backups (gitignored)
+./backup-techgear.sh --list
+./restore-techgear.sh         # newest set; takes a set name to pick another
+```
+
+A set is a `mysqldump` plus a `wp-content` tarball, checksummed in
+`manifest.json`. WordPress core is deliberately excluded — the image reinstalls
+it — which is why `restore-techgear.sh` re-runs `configure_wordpress_constants`
+and `configure_permalinks` afterwards: a fresh image boot writes a stock
+`wp-config.php` with no dynamic `$_SERVER['HTTPS']` computation, breaking link
+3 of the scheme chain below.
+
 ## Architecture
 
 **Traffic path:** nginx (`techgear/nginx-keylog`, built from `nginx/Dockerfile`)
@@ -170,6 +185,20 @@ made the step report success while creating nothing.
   in the capture can't be decrypted no matter what keys you have.
 - WP-CLI runs as uid 33 with a 512M memory limit; `wp-cli.yml` sets
   `allow-root` and a default URL to suppress `HTTP_HOST` warnings.
+- **`docker compose stop`, never `down`, before any prune.** Docker counts a
+  named volume as in-use only while a *container* references it, running or
+  stopped. `down` deletes the containers, orphaning both volumes, and the next
+  `docker volume prune` or `system prune --volumes` silently eats all the
+  seeded content. `docker-cleanup.sh` used to run `down` unconditionally before
+  its menu, so even its "light" option armed this.
+- What exhausts inodes here is **images and build cache, not volumes** —
+  overlayfs unpacks each layer as a tree of small files and every rebuild of
+  `techgear/nginx-keylog` dangles the old ones. `docker builder prune -af` plus
+  `docker image prune -f` is the fix; pruning volumes reclaims almost nothing
+  and destroys everything. Watch `df -i`, not `df -h`: the host can hit 100%
+  inodes at ~30% disk.
+- `~/nuke-docker.sh` (outside the repo) does `rm -rf /var/lib/docker`. No Docker
+  flag protects against it — only a backup does.
 
 ## Reference docs
 
